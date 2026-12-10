@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
+database/*before*.db
+database/*backup*.db
+database/*.bak
+exports/*.tmp.csv

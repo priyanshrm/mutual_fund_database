@@ -13,3 +13,7 @@ database/*.bak
 exports/*.tmp.csv
 
 database/*.db
+
+# Local backups
+backups/
+scripts/04_fetch_holdings.py.backup

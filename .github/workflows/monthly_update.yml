@@ -67,6 +67,7 @@ jobs:
 
           git add exports/groww_mutual_fund_universe.csv
           git add exports/failed_funds.csv
+          git add exports/unavailable_holdings.csv
 
           if git diff --cached --quiet; then
             echo "No collection file changes."

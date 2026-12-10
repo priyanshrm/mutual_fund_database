@@ -17,6 +17,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_DIR / "database" / "mutual_fund_database.db"
 FAILED_FILE = PROJECT_DIR / "exports" / "failed_funds.csv"
 
+UNAVAILABLE_FILE = PROJECT_DIR / "exports" / "unavailable_holdings.csv"
+
 FAILED_FILE.parent.mkdir(exist_ok=True)
 
 BASE_URL = "https://groww.in/v1/api/data/mf/web/v6/scheme/search/"
@@ -111,7 +113,50 @@ def remove_failure(scheme_code):
 
     records.to_csv(FAILED_FILE, index=False)
 
+def save_unavailable(scheme_code, fund_slug):
 
+    new_record = pd.DataFrame([{
+        "scheme_code": str(scheme_code),
+        "fund_slug": fund_slug,
+        "status": "NO_HOLDINGS_AVAILABLE",
+        "attempt_time": datetime.now().isoformat()
+    }])
+
+    if UNAVAILABLE_FILE.exists():
+        old_records = pd.read_csv(
+            UNAVAILABLE_FILE,
+            dtype={"scheme_code": "string"}
+        )
+
+        old_records = old_records[
+            old_records["scheme_code"] != str(scheme_code)
+        ]
+
+        records = pd.concat(
+            [old_records, new_record],
+            ignore_index=True
+        )
+    else:
+        records = new_record
+
+    records.to_csv(UNAVAILABLE_FILE, index=False)
+
+
+def remove_unavailable(scheme_code):
+
+    if not UNAVAILABLE_FILE.exists():
+        return
+
+    records = pd.read_csv(
+        UNAVAILABLE_FILE,
+        dtype={"scheme_code": "string"}
+    )
+
+    records = records[
+        records["scheme_code"] != str(scheme_code)
+    ]
+
+    records.to_csv(UNAVAILABLE_FILE, index=False)
 # --------------------------------------------------
 # MAIN
 # --------------------------------------------------
@@ -159,6 +204,7 @@ def main():
     print(f"\nFunds selected: {total}\n")
 
     successful = 0
+    unavailable = 0
     failed = 0
     start_time = time.time()
 
@@ -175,7 +221,12 @@ def main():
                         BASE_URL + fund_slug,
                         timeout=30
                     )
-                    response.raise_for_status()
+                    if response.status_code != 200:
+                        raise requests.HTTPError(
+                            f"Expected HTTP 200, received {response.status_code}",
+                            response=response
+                        )
+
                     data = response.json()
                     break
 
@@ -185,92 +236,131 @@ def main():
 
                     time.sleep(2 ** (attempt + 1))
 
-            holdings = data.get("holdings", [])
+            if not isinstance(data, dict):
+                raise ValueError("Invalid API response structure")
 
-            if not holdings:
-                raise ValueError("No holdings returned")
+            api_scheme_code = str(data.get("scheme_code", ""))
 
-            portfolio_dates = {
-                h.get("portfolio_date")
-                for h in holdings
-                if h.get("portfolio_date")
-            }
-
-            if len(portfolio_dates) != 1:
+            if api_scheme_code != str(scheme_code):
                 raise ValueError(
-                    f"Unexpected portfolio dates: {portfolio_dates}"
+                    f"Scheme code mismatch: expected {scheme_code}, "
+                    f"received {api_scheme_code}"
                 )
 
-            for holding in holdings:
+            if "holdings" not in data:
+                raise ValueError("Missing holdings field in API response")
 
-                security_key = make_security_key(holding)
+            holdings = data["holdings"]
 
-                cursor.execute("""
-                    INSERT INTO security_master (
-                        security_key,
-                        stock_search_id,
-                        company_name,
-                        instrument_name,
-                        nature_name,
-                        sector_name
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?)
+            if not isinstance(holdings, list):
+                raise ValueError("Invalid holdings format")
 
-                    ON CONFLICT(security_key) DO UPDATE SET
-                        company_name = excluded.company_name,
-                        instrument_name = excluded.instrument_name,
-                        nature_name = excluded.nature_name,
-                        sector_name = excluded.sector_name
-                """, (
-                    security_key,
-                    holding.get("stock_search_id"),
-                    holding.get("company_name") or security_key,
-                    holding.get("instrument_name"),
-                    holding.get("nature_name"),
-                    holding.get("sector_name")
-                ))
+            if not holdings:
 
-                cursor.execute("""
-                    INSERT INTO fund_holdings (
-                        scheme_code,
-                        security_key,
-                        portfolio_date,
-                        corpus_per,
-                        market_value,
-                        market_cap,
-                        rating
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                conn.rollback()
 
-                    ON CONFLICT(
-                        scheme_code,
-                        security_key,
-                        portfolio_date
-                    ) DO UPDATE SET
-                        corpus_per = excluded.corpus_per,
-                        market_value = excluded.market_value,
-                        market_cap = excluded.market_cap,
-                        rating = excluded.rating
-                """, (
+                unavailable += 1
+
+                save_unavailable(
                     scheme_code,
-                    security_key,
-                    holding.get("portfolio_date"),
-                    holding.get("corpus_per"),
-                    holding.get("market_value"),
-                    holding.get("market_cap"),
-                    holding.get("rating")
-                ))
+                    fund_slug
+                )
 
-            conn.commit()
+                remove_failure(scheme_code)
 
-            successful += 1
-            remove_failure(scheme_code)
+                print(
+                    f"\nUnavailable: {fund_slug} | No holdings returned"
+                )
+
+            else:
+
+                portfolio_dates = {
+                    h.get("portfolio_date")
+                    for h in holdings
+                    if isinstance(h, dict) and h.get("portfolio_date")
+                }
+
+                if (
+                    len(portfolio_dates) != 1
+                    or any(not isinstance(h, dict) for h in holdings)
+                    or any(not h.get("portfolio_date") for h in holdings)
+                ):
+                    raise ValueError(
+                        f"Unexpected portfolio dates: {portfolio_dates}"
+                    )
+
+                for holding in holdings:
+
+                    security_key = make_security_key(holding)
+
+                    cursor.execute("""
+                        INSERT INTO security_master (
+                            security_key,
+                            stock_search_id,
+                            company_name,
+                            instrument_name,
+                            nature_name,
+                            sector_name
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+
+                        ON CONFLICT(security_key) DO UPDATE SET
+                            company_name = excluded.company_name,
+                            instrument_name = excluded.instrument_name,
+                            nature_name = excluded.nature_name,
+                            sector_name = excluded.sector_name
+                    """, (
+                        security_key,
+                        holding.get("stock_search_id"),
+                        holding.get("company_name") or security_key,
+                        holding.get("instrument_name"),
+                        holding.get("nature_name"),
+                        holding.get("sector_name")
+                    ))
+
+                    cursor.execute("""
+                        INSERT INTO fund_holdings (
+                            scheme_code,
+                            security_key,
+                            portfolio_date,
+                            corpus_per,
+                            market_value,
+                            market_cap,
+                            rating
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+
+                        ON CONFLICT(
+                            scheme_code,
+                            security_key,
+                            portfolio_date
+                        ) DO UPDATE SET
+                            corpus_per = excluded.corpus_per,
+                            market_value = excluded.market_value,
+                            market_cap = excluded.market_cap,
+                            rating = excluded.rating
+                    """, (
+                        scheme_code,
+                        security_key,
+                        holding.get("portfolio_date"),
+                        holding.get("corpus_per"),
+                        holding.get("market_value"),
+                        holding.get("market_cap"),
+                        holding.get("rating")
+                    ))
+
+                conn.commit()
+
+                successful += 1
+                remove_failure(scheme_code)
+                remove_unavailable(scheme_code)
 
         except Exception as e:
 
             conn.rollback()
 
             failed += 1
+            remove_unavailable(scheme_code)
 
             save_failure(
                 scheme_code,
@@ -291,6 +381,7 @@ def main():
             f"\rProgress: {i}/{total} "
             f"({i/total*100:.1f}%)"
             f" | Success: {successful}"
+            f" | Unavailable: {unavailable}"
             f" | Failed: {failed}"
             f" | Elapsed: {elapsed/60:.1f} min"
             f" | ETA: {remaining/60:.1f} min",
@@ -307,8 +398,10 @@ def main():
 
     print("\n\nScraping completed.")
     print(f"Successful: {successful}")
+    print(f"Unavailable: {unavailable}")
     print(f"Failed: {failed}")
     print(f"Total time: {total_time/60:.2f} minutes")
+    print(f"Unavailable file: {UNAVAILABLE_FILE}")
     print(f"Failure file: {FAILED_FILE}")
     if failed > 0:
         print("\nERROR: Holdings collection was incomplete.")

@@ -11,3 +11,5 @@ database/*before*.db
 database/*backup*.db
 database/*.bak
 exports/*.tmp.csv
+
+database/*.db

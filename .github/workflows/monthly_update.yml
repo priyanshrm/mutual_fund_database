@@ -32,6 +32,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      - name: Download latest database from R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python scripts/06_sync_database_r2.py download
+
       - name: Discover mutual funds
         run: python scripts/01_fund_discovery.py
 
@@ -46,24 +53,30 @@ jobs:
       - name: Validate SQLite database
         run: python scripts/05_validate_database.py
 
-      - name: Save updated database
+      - name: Upload updated database to R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python scripts/06_sync_database_r2.py upload
+
+      - name: Commit collection files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add database/mutual_fund_database.db
           git add exports/groww_mutual_fund_universe.csv
           git add exports/failed_funds.csv
 
           if git diff --cached --quiet; then
-            echo "No database changes to commit."
+            echo "No collection file changes."
           else
-            git commit -m "Automated mutual fund data update $(date -u +'%Y-%m-%d')"
+            git commit -m "Update mutual fund collection records"
             git push
           fi
 
       - name: Report incomplete holdings collection
         if: steps.fetch_holdings.outcome == 'failure'
         run: |
-          echo "::error::Some holdings could not be fetched. Successful updates were saved; check exports/failed_funds.csv."
+          echo "::error::Some holdings could not be fetched. Check exports/failed_funds.csv."
           exit 1
